@@ -61,6 +61,8 @@ class ItemRankEntry(BaseModel):
     sku: str
     item_name: str
     total_quantity: int
+    dine_in_quantity: int = 0  # units eaten in (line type, else the order's)
+    takeaway_quantity: int = 0  # units taken away
     total_revenue: float
     order_count: int  # number of distinct orders containing this item
 
@@ -97,6 +99,8 @@ class ItemSummaryEntry(BaseModel):
     sku: str
     item_name: str
     total_quantity: int
+    dine_in_quantity: int = 0  # units eaten in (line type, else the order's)
+    takeaway_quantity: int = 0  # units taken away
     total_revenue: float
     order_count: int
     avg_quantity_per_order: float
@@ -108,6 +112,8 @@ class ItemSummaryResponse(BaseModel):
     from_date: Optional[date] = None
     to_date: Optional[date] = None
     total_items_sold: int  # sum of all quantities
+    dine_in_items_sold: int = 0
+    takeaway_items_sold: int = 0
     unique_items: int
     items: List[ItemSummaryEntry]
 
