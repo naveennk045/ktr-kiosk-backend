@@ -324,12 +324,23 @@ class DashboardService:
     # ─── Item-wise Analytics ───────────────────────────────────────────────────────────
 
     def _item_base_join(self, time_filters: list):
-        """Common join: order_items ➡ orders (COMPLETED, this store, time window)."""
+        """Common join: order_items ➡ orders (COMPLETED, this store, time window).
+
+        Units are also split by where they were eaten: a line's own order_type (parcel lines in
+        mixed orders) or, when it has none, the order's.
+        """
+        line_type = func.coalesce(OrderItem.order_type, Order.order_type)
         stmt = (
             select(
                 OrderItem.item_skuid.label("sku"),
                 OrderItem.item_name.label("item_name"),
                 func.sum(OrderItem.quantity).label("total_quantity"),
+                func.sum(
+                    case((line_type == OrderType.DINEIN, OrderItem.quantity), else_=0)
+                ).label("dine_in_quantity"),
+                func.sum(
+                    case((line_type == OrderType.TAKEAWAY, OrderItem.quantity), else_=0)
+                ).label("takeaway_quantity"),
                 func.sum(OrderItem.price * OrderItem.quantity).label("total_revenue"),
                 func.count(OrderItem.order_id.distinct()).label("order_count"),
             )
@@ -358,6 +369,8 @@ class DashboardService:
                 sku=r.sku,
                 item_name=r.item_name,
                 total_quantity=int(r.total_quantity or 0),
+                dine_in_quantity=int(r.dine_in_quantity or 0),
+                takeaway_quantity=int(r.takeaway_quantity or 0),
                 total_revenue=float(r.total_revenue or 0),
                 order_count=int(r.order_count or 0),
             )
@@ -423,15 +436,23 @@ class DashboardService:
 
         items = []
         total_items_sold = 0
+        dine_in_items_sold = 0
+        takeaway_items_sold = 0
         for r in rows:
             qty = int(r.total_quantity or 0)
+            dine_in = int(r.dine_in_quantity or 0)
+            takeaway = int(r.takeaway_quantity or 0)
             orders = int(r.order_count or 0)
             total_items_sold += qty
+            dine_in_items_sold += dine_in
+            takeaway_items_sold += takeaway
             items.append(
                 ItemSummaryEntry(
                     sku=r.sku,
                     item_name=r.item_name,
                     total_quantity=qty,
+                    dine_in_quantity=dine_in,
+                    takeaway_quantity=takeaway,
                     total_revenue=float(r.total_revenue or 0),
                     order_count=orders,
                     avg_quantity_per_order=round(qty / orders, 2) if orders else 0.0,
@@ -443,6 +464,8 @@ class DashboardService:
             from_date=from_date,
             to_date=to_date,
             total_items_sold=total_items_sold,
+            dine_in_items_sold=dine_in_items_sold,
+            takeaway_items_sold=takeaway_items_sold,
             unique_items=len(items),
             items=items,
         )
