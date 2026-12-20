@@ -702,6 +702,24 @@ def is_live(row: ComposeRow) -> bool:
     return str(row.data.get("active", "1")) == "1" and int(row.availability) == 1
 
 
+def renumbered_item_ranks(definitions: Iterable[Tuple[int, Dict[str, Any]]]) -> Dict[int, str]:
+    """
+    New itemrank values, 1..n across all items, in the order the kiosk lists them now (itemrank, then
+    definition id). Returns only the definitions whose itemrank changes.
+
+    Petpooja menus often give every item the same itemrank, so the order then rests on definition ids,
+    and a copy made for one store (a split, which gets a new id) would move to the end. Numbering
+    removes those ties. Every store keeps its exact order (categories interleave in Petpooja's list),
+    because every store sorts by this key.
+    """
+    ordered = sorted(definitions, key=lambda d: (_rank_key(d[1].get("itemrank")), d[0]))
+    return {
+        definition_id: str(position)
+        for position, (definition_id, data) in enumerate(ordered, start=1)
+        if str(data.get("itemrank")) != str(position)
+    }
+
+
 def sort_rows(rows: Iterable[ComposeRow]) -> List[ComposeRow]:
     """itemrank, then creation order (imports insert in Petpooja's order, so the kiosk order is kept)."""
     return sorted(rows, key=lambda r: (_rank_key(r.data.get("itemrank")), r.definition_id, int(r.item_id)))

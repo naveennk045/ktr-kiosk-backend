@@ -1,6 +1,6 @@
 # Temporary in-house menu management (replaces Petpooja menu)
 
-Status: backend implemented 2026-12-20 on branch `temp-menu-management`; a startup migration creates the tables and seeds every store; dashboard screens still to build · Lifetime: ~2 months, until proper menu management ships · Owner: kiosk-server
+Status: backend live (merged 2026-12-20); startup migrations create the tables, seed every store and number the item order; dashboard Menu page in ktr-one-client (branch `menu-management`) · Lifetime: ~2 months, until proper menu management ships · Owner: kiosk-server
 
 ## 1. Goal and constraints
 
@@ -303,6 +303,7 @@ All routes are under `/admin/menu` and are **admin only** (`require_admin`, Bear
 | POST | `/admin/menu/stores/{store}/items/availability` | Bulk toggle `{ "item_ids": [...], "availability": 0 }` |
 | DELETE | `/admin/menu/stores/{store}/items/{item_id}` | Remove the item from this store (soft) |
 | GET | `/admin/menu/stores/{store}/menu-document?include_unavailable=false` | The exact Petpooja-shaped document the kiosk catalog is built from (QA, diffing) |
+| GET | `/admin/menu/stores/{store}/menu-source` | Which menu the store's kiosk uses now: `petpooja` or `temp`. The dashboard's Menu page reads it. |
 | PUT | `/admin/menu/stores/{store}/menu-source` | **Cutover / rollback** `{ "menu_source": "temp" }` or `"petpooja"`. Clears the store's caches. Refuses `temp` (409) while the store has no items. |
 | **Lookups and shared edits** (no tables behind them; read from and written to the item documents) |||
 | GET | `/admin/menu/categories` | Distinct categories across live items, with item counts. Feeds the item form dropdown. |
@@ -475,6 +476,7 @@ The report has two comparisons:
 |---|---|
 | `0001_temp_menu_schema` (required) | Creates the tables, sequences and `stores.menu_source` (§4.2). |
 | `0002_temp_menu_seed` | Seeds every store from its stored menus with `source = "menu_history"` (below), in one transaction. **Stores stay on Petpooja**: cutover is still the per-store switch below. Skips a store that's already on `temp`, or that has no stored menu. |
+| `0003_temp_menu_item_order` | Numbers every item's `itemrank` 1..n in the order the kiosk lists them now (`renumbered_item_ranks()` in `document.py`). Petpooja gives every item `itemrank` 1, so the order otherwise rests on definition ids, and an item changed for one store only (a split: new definition, higher id) would move to the end. Every store's order stays exactly the same. |
 
 **What `menu_history` seeds** (`merge_menu_history()` in `app/menu/import_plan.py`):
 - The store's rows in `menus` (`petpooja` and `ktr-one`), newest first. A store that has used LiveMenuPage also gets the LiveMenuPage master row (`menus.id = 1`, which `/itemdetails` offers every store) at the end.
@@ -488,6 +490,8 @@ The seed's report per store is stored in `app_migrations.details` and logged as 
 - `kiosk_unchanged`, which should be `true`, plus the first differences if it isn't
 
 To run a migration again, delete its row from `app_migrations` and restart. The seed is idempotent: items a store already has are skipped.
+
+**Item order after 0003:** items sort by `itemrank`, then definition id. A new item from the dashboard gets the next number after the last item in its category. The import API (§8.2) keeps Petpooja's `itemrank` (usually 1), so items imported later sort before numbered ones: set their display order afterwards.
 
 **Checked against the production export** (`menus` rows 400–432, plus a stand-in for row 1, loaded into a copy of the dev database, with two app processes started at once):
 - Bandra: 23 available and 23 older items unavailable, from 29 rows.
@@ -530,7 +534,7 @@ Built and tested (backend):
 | Service, composer, cache | `app/menu/service.py`, `app/menu/composer.py`, `app/menu/cache.py` |
 | API | `app/menu/router.py`, `app/menu/schemas.py`, `/itemdetails` compatibility in `app/routers/itemdetails.py` |
 | Petpooja decoupling | `app/services/catalog_service.py`, `app/core/dependencies.py`, `app/services/order_service.py`, `app/services/payment_service.py`, `app/routers/petpooja.py` |
-| Tests | `tests/menu/` (37 tests, no database needed): `.venv/bin/python -m unittest discover -s tests -t .` |
+| Tests | `tests/menu/` (42 tests, no database needed): `.venv/bin/python -m unittest discover -s tests -t .` |
 
 It was checked end to end against a copy of the local dev database, with the app running. Covered:
 - import (dry run, real, idempotent re-import, second store with add-ons)
@@ -544,9 +548,16 @@ It was checked end to end against a copy of the local dev database, with the app
 - delete and rollback
 - the startup migrations and seed against the production menu export (§8.1)
 
+Dashboard (ktr-one-client, Menu page at `/menu`, which replaces Live Menu):
+- Which menu the store's kiosk shows (`GET`/`PUT …/menu-source`), with the switch both ways.
+- Items grouped by category with on/off per item and per category, search and an on/off filter.
+- Add and edit items (name, description, category or a new one, veg/non-veg/egg, price or sizes, taxes, add-on groups, display order). A shared item can be changed for every store or for this store only (split). Remove from this store, or delete an item only this store has. No image field (§2).
+- Rename and reorder categories.
+- A save over someone else's change is refused (409) and the list reloads.
+
 Still to do:
-- Dashboard screens in ktr-one: per-store item list with toggles, the item form (category dropdown or new category, tax pick list) and category rename. Until then, LiveMenuPage works through the compatibility layer.
 - Creating new add-on groups (§7.1).
+- `/itemdetails` (the compatibility layer for the old LiveMenuPage) can go once no dashboard build uses LiveMenuPage.
 
 **Optional, if you want a change history:** add a `temp_data_history(temp_data_id, version, data, changed_by, changed_at)` table, written in the same transaction as every update. About 20 lines of code, and it gives undo and "who changed the price".
 

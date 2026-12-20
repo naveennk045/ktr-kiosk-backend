@@ -149,6 +149,12 @@ async def store_menu_document(
     return await service.menu_document(store, include_unavailable)
 
 
+@router.get("/stores/{store}/menu-source", response_model=MenuSourceOut)
+async def get_menu_source(store: Store = Depends(path_store)):
+    """Where this store's kiosk menu comes from: "petpooja" (the stored Petpooja menus) or "temp" (in-house)."""
+    return {"store_id": store.id, "store_code": store.store_code, "menu_source": store.menu_source}
+
+
 @router.put("/stores/{store}/menu-source", response_model=MenuSourceOut)
 async def set_menu_source(body: MenuSourceRequest, store: Store = Depends(path_store),
                           service: MenuService = Depends(get_menu_service)):

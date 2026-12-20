@@ -7,6 +7,9 @@ Startup migrations for the temporary in-house menu (run by app.db.migrations at 
 0002_temp_menu_seed    seeds every store once from its stored menus (source "menu_history"): the items
                        its kiosk serves today stay available, every older item is added unavailable.
                        Stores stay on Petpooja; switching one over is still PUT .../menu-source.
+0003_temp_menu_item_order  numbers all items 1..n (itemrank) in the order the kiosk lists them now.
+                       Petpooja gave every item itemrank 1, so the order rested on creation order and
+                       an item changed for one store only (a new copy) would move to the end.
 """
 
 import logging
@@ -113,7 +116,15 @@ async def seed_temp_menu(session: AsyncSession) -> Dict[str, Any]:
     return {"stores": results}
 
 
+async def number_item_order(session: AsyncSession) -> Dict[str, Any]:
+    changed = await MenuService(session, None, None).renumber_item_ranks()
+    log_event(logger, "menu.item_order_numbered", f"Numbered the display order of {changed} menu items",
+              items_changed=changed)
+    return {"items_renumbered": changed}
+
+
 TEMP_MENU_MIGRATIONS = [
     Migration("0001_temp_menu_schema", create_temp_menu_schema, required=True),
     Migration("0002_temp_menu_seed", seed_temp_menu),
+    Migration("0003_temp_menu_item_order", number_item_order),
 ]
