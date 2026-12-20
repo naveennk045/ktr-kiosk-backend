@@ -42,6 +42,7 @@ from app.menu.document import (
     normalize_addon_group_changes,
     normalize_category_changes,
     normalize_tax_changes,
+    renumbered_item_ranks,
     sort_rows,
     _rank_key,
 )
@@ -286,6 +287,19 @@ class MenuService:
         log_event(logger, "menu.item_split", f'Menu item "{doc["itemname"]}" split for stores {sorted(chosen)}',
                   definition_id=row.id, new_definition_id=new_row.id, store_ids=sorted(chosen))
         return await self.get_definition(new_row.id)
+
+    async def renumber_item_ranks(self) -> int:
+        """Numbers all items 1..n in their current order (see renumbered_item_ranks).
+        Doesn't commit. Returns how many items changed."""
+        rows = await self._live_definitions(lock=True)
+        changes = renumbered_item_ranks((r.id, r.data) for r in rows)
+        for row in rows:
+            if row.id in changes:
+                row.data = {**row.data, "itemrank": changes[row.id]}
+                row.version = row.version + 1
+                self._touch(row)
+        await self.db.flush()
+        return len(changes)
 
     # ------------------------------------------------------------------ store menu
     async def _store_rows(self, store: Store) -> List[Tuple[TempItem, TempData]]:
