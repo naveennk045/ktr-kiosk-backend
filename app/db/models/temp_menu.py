@@ -27,8 +27,10 @@ from sqlalchemy.dialects.postgresql import JSONB
 from app.db.session import Base
 from app.menu.constants import TEMP_ITEM_ID_START, TEMP_MENU_REF_START
 
-TEMP_ITEM_ID_SEQ = Sequence("temp_items_item_id_seq", start=TEMP_ITEM_ID_START, metadata=Base.metadata)
-TEMP_MENU_REF_SEQ = Sequence("temp_menu_ref_seq", start=TEMP_MENU_REF_START, metadata=Base.metadata)
+# Not attached to Base.metadata: the tables and sequences are created by startup migration
+# 0001_temp_menu_schema (app/menu/migrations.py), not by create_all.
+TEMP_ITEM_ID_SEQ = Sequence("temp_items_item_id_seq", start=TEMP_ITEM_ID_START)
+TEMP_MENU_REF_SEQ = Sequence("temp_menu_ref_seq", start=TEMP_MENU_REF_START)
 
 
 class TempData(Base):

@@ -64,10 +64,11 @@ class MenuSourceRequest(BaseModel):
 class ImportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     store: str
-    source: Literal["latest_menu_row", "menu_row", "payload"] = Field(
+    source: Literal["menu_history", "latest_menu_row", "menu_row", "payload"] = Field(
         "latest_menu_row",
-        description='"latest_menu_row": the store\'s newest Petpooja push. "menu_row": the row in menu_row_id. '
-                    '"payload": the JSON in menu.',
+        description='"menu_history": what the kiosk serves today plus every older item the store has had '
+                    '(unavailable); the startup seed uses this. "latest_menu_row": the store\'s newest Petpooja '
+                    'push. "menu_row": the row in menu_row_id. "payload": the JSON in menu.',
     )
     menu_row_id: Optional[int] = Field(None, description='Row of the menus table when source is "menu_row"')
     menu: Optional[Dict[str, Any]] = Field(None, description='Full Petpooja menu JSON when source is "payload"')

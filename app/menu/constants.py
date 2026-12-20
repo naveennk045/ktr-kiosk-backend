@@ -18,3 +18,9 @@ MENU_SOURCES = (MENU_SOURCE_PETPOOJA, MENU_SOURCE_TEMP)
 TEMP_ITEM_ID_START = 5_000_000_000
 # Ids for things embedded in item documents (new categories, taxes, add-on groups, variations).
 TEMP_MENU_REF_START = 7_000_000_000
+
+# menus.provider values the kiosk serves when a store is on Petpooja (newest row wins).
+KIOSK_MENU_PROVIDERS = ("petpooja", "ktr-one")
+LIVE_MENU_PROVIDER = "ktr-one"  # rows saved by ktr-one's LiveMenuPage (POST /itemdetails)
+# The menus row LiveMenuPage offers every store to pick items from (see app/routers/itemdetails.py).
+LIVE_MENU_MASTER_ROW_ID = 1

@@ -9,13 +9,16 @@ For each item, in the menu's own order (so the kiosk order stays the same):
 3. with merge_across_stores, link to an existing definition from another store when the documents
    are identical (except active / in_stock); otherwise create a definition.
 4. list it in the store with item_id = Petpooja itemid and availability = Petpooja active.
+
+merge_menu_history() builds the menu a store is seeded from: what its kiosk serves today, plus every
+older item it has had (unavailable), so admins can switch those back on instead of re-creating them.
 """
 
 from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from app.menu.defaults import CATEGORY_DEFAULTS, ITEM_DEFAULTS, TAX_DEFAULTS
 from app.menu.document import (
@@ -244,3 +247,60 @@ async def plan_import(
             report["items"]["created"] += 1
 
     return plan
+
+
+def merge_menu_history(current: Dict[str, Any], older: Sequence[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """
+    One menu holding every item a store has had, for seeding it.
+
+    ``current`` is the menu the kiosk serves today: its items keep their data and ``active`` flag, so
+    the store's kiosk is unchanged by the seed. ``older`` are earlier menus, newest first. An item found
+    only there is added from the newest menu that has it, with ``active = "0"`` (seeded unavailable);
+    its category, taxes and add-on groups come from that same menu when ``current`` lacks them.
+    """
+    merged = copy.deepcopy(current)
+    items = merged.setdefault("items", [])
+    lists = {key: merged.setdefault(key, []) for key in ("categories", "taxes", "addongroups")}
+    known = {
+        "categories": set(_index(lists["categories"], "categoryid")),
+        "taxes": set(_index(lists["taxes"], "taxid")),
+        "addongroups": set(_index(lists["addongroups"], "addongroupid")),
+    }
+    seen = {str(i.get("itemid") or "").strip() for i in items if isinstance(i, dict)}
+    current_count = len(seen)
+    added = 0
+
+    def bring(key: str, wanted: str, source: Dict[str, Dict[str, Any]]) -> None:
+        if wanted and wanted not in known[key] and wanted in source:
+            lists[key].append(copy.deepcopy(source[wanted]))
+            known[key].add(wanted)
+
+    for menu in older:
+        if not isinstance(menu, dict):
+            continue
+        categories = _index(menu.get("categories"), "categoryid")
+        taxes = _index(menu.get("taxes"), "taxid")
+        groups = _index(menu.get("addongroups"), "addongroupid")
+        for raw in menu.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            itemid = str(raw.get("itemid") or "").strip()
+            if not itemid or itemid in seen:
+                continue
+            seen.add(itemid)
+            item = copy.deepcopy(raw)
+            item["active"] = "0"
+            items.append(item)
+            added += 1
+            bring("categories", str(item.get("item_categoryid") or "").strip(), categories)
+            try:
+                tax_ids = parse_id_list(item.get("item_tax"))
+            except _Invalid:
+                tax_ids = []
+            for tid in tax_ids:
+                bring("taxes", tid, taxes)
+            for ref in item.get("addon") or []:
+                if isinstance(ref, dict):
+                    bring("addongroups", str(ref.get("addon_group_id") or "").strip(), groups)
+
+    return merged, {"current_items": current_count, "added_from_history": added}

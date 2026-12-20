@@ -1,6 +1,6 @@
 # Temporary in-house menu management (replaces Petpooja menu)
 
-Status: backend implemented 2026-12-20 (not yet committed); dashboard screens still to build · Lifetime: ~2 months, until proper menu management ships · Owner: kiosk-server
+Status: backend implemented 2026-12-20 on branch `temp-menu-management`; a startup migration creates the tables and seeds every store; dashboard screens still to build · Lifetime: ~2 months, until proper menu management ships · Owner: kiosk-server
 
 ## 1. Goal and constraints
 
@@ -18,7 +18,8 @@ Status: backend implemented 2026-12-20 (not yet committed); dashboard screens st
 | Prices across stores | Admins edit prices. An edit applies to every store that lists the item. "Change for this store only" splits the item for that store (§7.2). |
 | Unavailable items | Hidden on the kiosk, as today. No "sold out" display. |
 | Permissions | Admin only: every `/admin/menu` route uses `require_admin`. No role split. |
-| Images | **Pending, the user will decide on image storage.** Until then nothing changes: `item_image_url` and `category_image_url` are stored and passed through, and the `ITEM_IMAGES` / `CATEGORY_IMAGES` overrides and the store-2 rule stay in `catalog_service.py`. |
+| Images | **No image upload for now** (decided 2026-12-20). Seeded items keep their Petpooja `item_image_url` / `category_image_url`, and the existing `ITEM_IMAGES` / `CATEGORY_IMAGES` overrides and the store-2 rule in `catalog_service.py` still apply, because item and category ids are kept. New items have no image: the dashboard form doesn't offer one and `item_image_url` stays `""`. |
+| Seeding | **One-time startup migration** (§8.1). The tables and the seed run once per database at startup, recorded in `app_migrations`. |
 
 ## 3. Core idea: rebuild the Petpooja menu document for each store
 
@@ -79,11 +80,11 @@ erDiagram
     }
 ```
 
-### 4.2 DDL (`scripts/add_temp_menu_tables.sql`)
+### 4.2 DDL (startup migration `0001_temp_menu_schema`)
+
+The statements live in `app/menu/migrations.py` (`SCHEMA_STATEMENTS`), which is the only place they're defined: `temp_data` and `temp_items` are left out of `create_all` in `app/main.py`, and the models' sequences aren't attached to `Base.metadata`. Keep the models in `app/db/models/temp_menu.py` in step with them. The migration runs once per database at startup (§8.1).
 
 ```sql
-BEGIN;
-
 CREATE TABLE IF NOT EXISTS temp_data (
     id          BIGSERIAL PRIMARY KEY,
     type        SMALLINT    NOT NULL,              -- TempDataType: 1 = ITEM_DATA (more purposes can be added later)
@@ -122,9 +123,9 @@ CREATE INDEX IF NOT EXISTS ix_temp_items_temp_data_id ON temp_items (temp_data_i
 CREATE SEQUENCE IF NOT EXISTS temp_menu_ref_seq START WITH 7000000000;
 
 ALTER TABLE stores ADD COLUMN IF NOT EXISTS menu_source VARCHAR(16) NOT NULL DEFAULT 'petpooja';
-
-COMMIT;
 ```
+
+Rollback, only once no store uses `menu_source = 'temp'`: `DROP TABLE temp_items; DROP TABLE temp_data; DROP SEQUENCE temp_items_item_id_seq; DROP SEQUENCE temp_menu_ref_seq; ALTER TABLE stores DROP COLUMN menu_source; DELETE FROM app_migrations WHERE name LIKE '000%_temp_menu_%';`
 
 `type` has no CHECK constraint on purpose: a new purpose only needs a new constant in `TempDataType`. There's no GIN index on `data`, because there are only tens of rows and every read loads the whole set.
 
@@ -277,7 +278,7 @@ async def build_menu_document(db, store, include_unavailable=False) -> dict:
 | `app/services/payment_service.py` | Building the order service from an order no longer needs Petpooja credentials for temp stores. |
 | `app/routers/petpooja.py` | Menu webhook: if the store is `temp`, store the row for reference but don't rebuild the cache, so a stray push can't overwrite the live menu. |
 | `app/routers/itemdetails.py` | Compatibility layer so the existing **ktr-one LiveMenuPage keeps working unchanged**. `GET` returns `build_menu_document(store, include_unavailable=True)`. `POST {items, categories}` sets `availability = 1` for the posted `itemid`s and `0` for the store's other items, which turns it into a bulk toggle. Remove it once the new dashboard screens ship. |
-| `app/main.py` | Mount `app/menu/router.py`. Add `ALTER TABLE stores ADD COLUMN IF NOT EXISTS menu_source …` to the startup block (the current pattern). |
+| `app/main.py` | Mount `app/menu/router.py`. Leave `temp_data` / `temp_items` out of `create_all`, then run the startup migrations (`app/db/migrations.py`, §8.1) before anything reads `stores`. |
 
 ## 7. API design
 
@@ -311,7 +312,7 @@ All routes are under `/admin/menu` and are **admin only** (`require_admin`, Bear
 | GET | `/admin/menu/addon-groups` | Distinct add-on groups across live items. |
 | PATCH | `/admin/menu/addon-groups/{addongroupid}` | Change a group's name, rank, active flag, or its whole `addongroupitems` list (add-on item ids are kept). Updates every item carrying it. |
 | **Import** |||
-| POST | `/admin/menu/import` | Seed from the store's last Petpooja menu, or from a pasted JSON (`dry_run` supported) |
+| POST | `/admin/menu/import` | Seed a store (`dry_run` supported). `source`: `menu_history` (what the startup seed uses, §8.1), `latest_menu_row` (newest Petpooja push), `menu_row` (a given `menus` row) or `payload` (pasted JSON). The startup migration already seeds every store once; use this for anything later. |
 
 Add-on groups work in the document and the composer, the import keeps them, and they can be listed and edited. Items can attach existing groups by `addon_group_id`. **Creating a new add-on group isn't supported yet** (422 with a clear message). The local dev data has one group ("Extras": Neer Chutney on Medu Wada, Dal Vada, Idli Chutney and Thatte Idli), so imports carry it over.
 
@@ -464,9 +465,42 @@ The report has two comparisons:
 - Unknown keys are kept (`extra="allow"`), so nothing the old JSON carried is lost.
 - Responses give `created_by` / `updated_by` as `admin_users.id`.
 
-## 8. Import and cutover, one store at a time
+## 8. Seeding, import and cutover
 
-**Import algorithm** (idempotent, one transaction). Process the Petpooja JSON's items in their original order. For each item:
+### 8.1 Startup migrations (one time)
+
+`app/db/migrations.py` runs a list of one-time migrations at startup, in order, each once per database. Each is recorded in `app_migrations(name, applied_at, details)`. Production runs 2 gunicorn workers, and both start the app at once. A Postgres advisory lock (`pg_advisory_xact_lock`) lets one worker run a migration while the other waits, then finds it recorded and skips it. A migration and its record share one transaction, so a failure leaves nothing behind, and the migration runs again at the next startup. A `required` migration that fails stops startup. Any other failure is logged (`migration.failed`) and the app starts anyway.
+
+| Migration | What it does |
+|---|---|
+| `0001_temp_menu_schema` (required) | Creates the tables, sequences and `stores.menu_source` (§4.2). |
+| `0002_temp_menu_seed` | Seeds every store from its stored menus with `source = "menu_history"` (below), in one transaction. **Stores stay on Petpooja**: cutover is still the per-store switch below. Skips a store that's already on `temp`, or that has no stored menu. |
+
+**What `menu_history` seeds** (`merge_menu_history()` in `app/menu/import_plan.py`):
+- The store's rows in `menus` (`petpooja` and `ktr-one`), newest first. A store that has used LiveMenuPage also gets the LiveMenuPage master row (`menus.id = 1`, which `/itemdetails` offers every store) at the end.
+- The newest row is what the kiosk serves today. Its items are seeded as they are, with their availability, **so the kiosk is unchanged**.
+- Every item found only in older rows is added **unavailable**, taken from the newest row that has it, so admins can switch it back on instead of re-creating it. Its category, taxes and add-on groups come from that same row when today's menu lacks them.
+- Then the normal import runs (below), with `merge_across_stores` on.
+
+The seed's report per store is stored in `app_migrations.details` and logged as `menu.seeded`. Each store's entry has:
+- the menu rows read
+- the item counts and availability counts
+- `kiosk_unchanged`, which should be `true`, plus the first differences if it isn't
+
+To run a migration again, delete its row from `app_migrations` and restart. The seed is idempotent: items a store already has are skipped.
+
+**Checked against the production export** (`menus` rows 400–432, plus a stand-in for row 1, loaded into a copy of the dev database, with two app processes started at once):
+- Bandra: 23 available and 23 older items unavailable, from 29 rows.
+- Versova: 23 available and 21 unavailable, from 6 rows. All 44 matched Bandra's documents, so both stores share the definitions.
+- `kiosk_unchanged` was `true` for both.
+- Only one process ran the migrations.
+- A restart ran nothing again.
+- A forced rerun added nothing.
+- After cutover, Bandra's kiosk catalog matched row 431 exactly, images included. An older item switched back on showed with its image and category.
+
+### 8.2 Import algorithm
+
+The import is idempotent and runs in one transaction. Process the Petpooja JSON's items in their original order. For each item:
 
 1. **Embed** its category (looked up from `categories[]` by `item_categoryid`), its taxes (from `taxes[]` by the ids in `item_tax`) and its add-on groups (from `addongroups[]` by `addon[]`). Keep the Petpooja ids.
 2. **Merge categories by name across stores.** If a live item already carries a category with the same normalised name and a different id, use the existing category instead. Taxes merge the same way, by name and rate. Without this, a new item listed in both stores would make Versova show two "Idli" tabs.
@@ -474,11 +508,12 @@ The report has two comparisons:
 3. If a `temp_items` row with this `itemid` already exists, **skip** the item. With `merge_across_stores`, **link** to an existing definition when name, price, category, taxes and variations all match. Otherwise **create** a definition.
 4. Insert `temp_items(item_id = petpooja itemid, store, availability = 1 if active == "1" else 0)`.
 
-**Cutover checklist (per store):**
+### 8.3 Cutover checklist (per store)
 
-1. Run the import as a dry run (the default). Check `warnings`, `parity` (should be identical) and **`current_kiosk`** (what changes for customers). Then run it again with `"dry_run": false`.
-   - `parity` is the main acceptance test: `PetpoojaMapper(source).build()` must equal `PetpoojaMapper(build_menu_document(store)).build()`. Same items, prices, taxes, categories and order.
-   - Importing a second store reuses categories that already exist under the same id, and the stored copy wins. So `parity` may list category names or images that differ from that store's Petpooja row (e.g. "Wada / Snacks" vs "Vada / Snacks"). That's expected.
+1. Check the store's entry in `app_migrations.details` for `0002_temp_menu_seed`: `kiosk_unchanged` should be `true`. Compare `GET /admin/menu/stores/{store}/menu-document` with what the kiosk shows if in doubt.
+   - `kiosk_unchanged` / `parity` is the main acceptance test: `PetpoojaMapper(today's row).build()` must equal `PetpoojaMapper(build_menu_document(store)).build()`. Same items, prices, taxes, categories and order.
+   - A store seeded after another reuses categories that already exist under the same id, and the stored copy wins. So a store whose row names a category differently (e.g. "Wada / Snacks" vs "Vada / Snacks") would show that difference. Production's two stores have identical live rows, so they don't.
+   - For a store added later, run `POST /admin/menu/import` as a dry run first (the default), then with `"dry_run": false`.
 2. `PUT /admin/menu/stores/KTR-BANDRA/menu-source { "menu_source": "temp" }`. It clears the store's caches. From then on, this store's orders are no longer pushed to Petpooja.
 3. Place a test order on the kiosk (dine-in and takeaway). Check the totals, the KOT, the KDS and the TMS board.
 4. **Rollback:** `PUT …/menu-source { "menu_source": "petpooja" }`. The `menus` table is untouched, so the store serves its old rows again.
@@ -489,13 +524,13 @@ Built and tested (backend):
 
 | Part | Files |
 |---|---|
-| Schema | `scripts/add_temp_menu_tables.sql`, `app/db/models/temp_menu.py`, `stores.menu_source` in `app/db/models/store.py`. Startup also creates them: `app/db/session.py`, `app/main.py`. |
+| Schema and seed | Startup migrations: runner `app/db/migrations.py`, menu migrations `app/menu/migrations.py`, wired in `app/main.py`. Models: `app/db/models/temp_menu.py`, `stores.menu_source` in `app/db/models/store.py`. |
 | Document rules (validation, defaults, embedding, PATCH merge, shared edits, compose) | `app/menu/document.py`, `app/menu/defaults.py`, `app/menu/errors.py`, `app/menu/constants.py` |
-| Import plan and parity check | `app/menu/import_plan.py`, `app/menu/parity.py` |
+| Import plan, history merge, parity check | `app/menu/import_plan.py`, `app/menu/parity.py` |
 | Service, composer, cache | `app/menu/service.py`, `app/menu/composer.py`, `app/menu/cache.py` |
 | API | `app/menu/router.py`, `app/menu/schemas.py`, `/itemdetails` compatibility in `app/routers/itemdetails.py` |
 | Petpooja decoupling | `app/services/catalog_service.py`, `app/core/dependencies.py`, `app/services/order_service.py`, `app/services/payment_service.py`, `app/routers/petpooja.py` |
-| Tests | `tests/menu/` (32 tests, no database needed): `.venv/bin/python -m unittest discover -s tests -t .` |
+| Tests | `tests/menu/` (37 tests, no database needed): `.venv/bin/python -m unittest discover -s tests -t .` |
 
 It was checked end to end against a copy of the local dev database, with the app running. Covered:
 - import (dry run, real, idempotent re-import, second store with add-ons)
@@ -507,6 +542,7 @@ It was checked end to end against a copy of the local dev database, with the app
 - the `/itemdetails` bulk toggle
 - a stray Petpooja push being ignored
 - delete and rollback
+- the startup migrations and seed against the production menu export (§8.1)
 
 Still to do:
 - Dashboard screens in ktr-one: per-store item list with toggles, the item form (category dropdown or new category, tax pick list) and category rename. Until then, LiveMenuPage works through the compatibility layer.
@@ -516,7 +552,8 @@ Still to do:
 
 ## 10. Still open
 
-- **Image storage:** the user will decide. Until then, image URLs stay as plain strings in the document, and the code overrides stay in place (§2).
+- **Image upload** for new items: not planned for now (§2). If it comes back, an item form field for `item_image_url` (and a place to store the files) is all the backend needs.
+- **The production export didn't include `menus.id = 1`** (the LiveMenuPage master row). The seed reads it from the production database, so items found only there are seeded too, as unavailable.
 
 ## 11. Exit path to proper menu management
 

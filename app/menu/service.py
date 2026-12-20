@@ -22,7 +22,13 @@ from app.db.models.store import Store
 from app.db.models.temp_menu import TEMP_ITEM_ID_SEQ, TEMP_MENU_REF_SEQ, TempData, TempItem
 from app.menu.cache import invalidate_catalog_cache
 from app.menu.composer import build_menu_document
-from app.menu.constants import MENU_SOURCE_TEMP, TempDataType
+from app.menu.constants import (
+    KIOSK_MENU_PROVIDERS,
+    LIVE_MENU_MASTER_ROW_ID,
+    LIVE_MENU_PROVIDER,
+    MENU_SOURCE_TEMP,
+    TempDataType,
+)
 from app.menu.document import (
     ComposeRow,
     Registry,
@@ -40,7 +46,7 @@ from app.menu.document import (
     _rank_key,
 )
 from app.menu.errors import MenuBadRequest, MenuConflict, MenuNotFound
-from app.menu.import_plan import ExistingDefinition, plan_import
+from app.menu.import_plan import ExistingDefinition, merge_menu_history, plan_import
 from app.menu.parity import catalog_differences
 from app.services.store_cache import invalidate_store_cache
 
@@ -521,9 +527,27 @@ class MenuService:
             .limit(1)
         )).scalar_one_or_none()
 
-    async def import_menu(self, store: Store, source: str, menu: Optional[Dict[str, Any]],
-                          merge_across_stores: bool, dry_run: bool,
-                          menu_row_id: Optional[int] = None) -> Dict[str, Any]:
+    async def _menu_history(self, store_id: int) -> List[Menu]:
+        """
+        Every menu row the store's kiosk has served, newest first (the first is what it serves today).
+        A store that used LiveMenuPage picked its items from the master row, so that row comes last.
+        """
+        rows = list((await self.db.execute(
+            select(Menu)
+            .where(Menu.store_id == store_id, Menu.provider.in_(list(KIOSK_MENU_PROVIDERS)))
+            .order_by(Menu.id.desc())
+        )).scalars().all())
+        uses_live_menu = any(r.provider == LIVE_MENU_PROVIDER for r in rows)
+        if uses_live_menu and all(r.id != LIVE_MENU_MASTER_ROW_ID for r in rows):
+            master = await self.db.get(Menu, LIVE_MENU_MASTER_ROW_ID)
+            if master is not None and isinstance(master.data, dict):
+                rows.append(master)
+        return rows
+
+    async def prepare_import(self, store: Store, source: str, menu: Optional[Dict[str, Any]],
+                             merge_across_stores: bool, menu_row_id: Optional[int] = None,
+                             dry_run: bool = False) -> Dict[str, Any]:
+        """Writes the import into the session (flushed, not committed) and returns its report."""
         store_id, store_code, store_source = store.id, store.store_code, store.menu_source
         source_info: Dict[str, Any] = {"type": source}
         menu_row: Optional[Menu] = None
@@ -537,6 +561,14 @@ class MenuService:
             menu_row = await self.db.get(Menu, menu_row_id)
             if menu_row is None or menu_row.store_id != store_id:
                 raise MenuNotFound(f"Menu row {menu_row_id} not found for {store_code}")
+        elif source == "menu_history":
+            history = await self._menu_history(store_id)
+            if not history:
+                raise MenuNotFound(f"No menu stored for {store_code}")
+            menu, counts = merge_menu_history(history[0].data, [r.data for r in history[1:]])
+            source_info.update(menu_row_id=history[0].id, provider=history[0].provider,
+                               received_at=history[0].created_at.isoformat(),
+                               rows_read=[r.id for r in history], **counts)
         elif menu is None:
             raise MenuBadRequest('Send the Petpooja menu JSON in "menu" when source is "payload"')
         if menu_row is not None:
@@ -544,7 +576,7 @@ class MenuService:
             source_info.update(menu_row_id=menu_row.id, provider=menu_row.provider,
                                received_at=menu_row.created_at.isoformat())
         # What the kiosk serves today (CatalogService tier 2), to show what changes at cutover.
-        kiosk_row = await self._latest_menu_row(store_id, ["petpooja", "ktr-one"])
+        kiosk_row = await self._latest_menu_row(store_id, list(KIOSK_MENU_PROVIDERS))
         kiosk_menu = (kiosk_row.id, kiosk_row.provider, kiosk_row.data) if kiosk_row is not None else None
         if not isinstance(menu, dict) or not isinstance(menu.get("items"), list):
             raise MenuBadRequest("The menu must be a Petpooja menu object with an items list")
@@ -585,19 +617,28 @@ class MenuService:
             kiosk_diffs = catalog_differences(kiosk_menu[2], rebuilt)
             current_kiosk = {"menu_row_id": kiosk_menu[0], "provider": kiosk_menu[1],
                              "identical": not kiosk_diffs, "differences": kiosk_diffs}
-        report = {
+        available = sum(1 for listing in plan.listings if listing.availability == 1)
+        return {
             "store_id": store_id,
             "store_code": store_code,
             "dry_run": dry_run,
             "source": source_info,
             **plan.report,
+            "availability": {"available": available, "unavailable": len(plan.listings) - available},
             "parity": {"identical": not differences, "differences": differences},
             "current_kiosk": current_kiosk,
         }
+
+    async def import_menu(self, store: Store, source: str, menu: Optional[Dict[str, Any]],
+                          merge_across_stores: bool, dry_run: bool,
+                          menu_row_id: Optional[int] = None) -> Dict[str, Any]:
+        store_id, store_code = store.id, store.store_code
+        report = await self.prepare_import(store, source, menu, merge_across_stores, menu_row_id, dry_run)
         if dry_run:
             await self.db.rollback()
         else:
             await self._finish([store_id])
         log_event(logger, "menu.imported", f"Menu import for {store_code} ({'dry run' if dry_run else 'applied'})",
-                  store_id=store_id, dry_run=dry_run, items=plan.report["items"], parity_identical=not differences)
+                  store_id=store_id, dry_run=dry_run, items=report["items"],
+                  parity_identical=report["parity"]["identical"])
         return report

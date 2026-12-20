@@ -200,9 +200,12 @@ async def import_menu(
     service: MenuService = Depends(get_menu_service),
 ) -> Dict[str, Any]:
     """
-    Seed a store from a Petpooja menu. ``dry_run`` (default) changes nothing. The report's ``parity``
-    compares the rebuilt menu with the import source; ``current_kiosk`` compares it with the menu row
-    the kiosk serves today (newest petpooja or ktr-one row), i.e. what changes for customers at cutover.
+    Seed a store from a Petpooja menu. ``dry_run`` (default) changes nothing. Startup migration
+    0002 already seeds every store once with ``source = "menu_history"``; use this for anything later.
+
+    The report's ``parity`` compares the rebuilt menu with the import source; ``current_kiosk``
+    compares it with the menu row the kiosk serves today (newest petpooja or ktr-one row), i.e. what
+    changes for customers at cutover.
     """
     store = await resolve_active_store(db, body.store)
     return await service.import_menu(store, body.source, body.menu, body.merge_across_stores, body.dry_run,
