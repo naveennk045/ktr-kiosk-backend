@@ -12,6 +12,7 @@ from app.db.models.store import Store
 from app.db.session import get_db
 from app.services.catalog_service import CatalogService
 from app.services.order_service import OrderService
+from app.menu.constants import MENU_SOURCE_TEMP
 from app.services.store_cache import get_petpooja_credentials_cached
 from app.utils.petpooja import PetpoojaClient
 
@@ -83,9 +84,12 @@ async def get_petpooja_client(
     store: Store = Depends(get_store_context),
     redis_client: redis.Redis = Depends(get_redis_client),
     db: AsyncSession = Depends(get_db),
-) -> PetpoojaClient:
+) -> PetpoojaClient | None:
+    """None for an in-house menu store without Petpooja credentials (it never calls Petpooja)."""
     creds = await get_petpooja_credentials_cached(redis_client, db, store.id)
     if not creds:
+        if store.menu_source == MENU_SOURCE_TEMP:
+            return None
         raise HTTPException(
             status_code=503,
             detail="Petpooja is not configured for this store",
@@ -95,7 +99,7 @@ async def get_petpooja_client(
 
 async def get_catalog_service(
     redis_client=Depends(get_redis_client),
-    petpooja_client: PetpoojaClient = Depends(get_petpooja_client),
+    petpooja_client: PetpoojaClient | None = Depends(get_petpooja_client),
     store: Store = Depends(get_store_context),
 ) -> CatalogService:
     return CatalogService(redis_client, petpooja_client, store.id)
@@ -104,12 +108,12 @@ async def get_catalog_service(
 async def get_order_service(
     db=Depends(get_db),
     catalog_service: CatalogService = Depends(get_catalog_service),
-    petpooja_client: PetpoojaClient = Depends(get_petpooja_client),
+    petpooja_client: PetpoojaClient | None = Depends(get_petpooja_client),
     store: Store = Depends(get_store_context),
     redis_client: redis.Redis = Depends(get_redis_client),
 ) -> OrderService:
     creds = await get_petpooja_credentials_cached(redis_client, db, store.id)
-    if not creds:
+    if not creds and store.menu_source != MENU_SOURCE_TEMP:
         raise HTTPException(
             status_code=503,
             detail="Petpooja is not configured for this store",

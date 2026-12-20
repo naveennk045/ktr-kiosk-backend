@@ -2,15 +2,18 @@ import logging
 from typing import Any, Dict
 
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, Body
+from fastapi import APIRouter, Depends, Body, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 from typing import List, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.core.dependencies import get_db, get_redis_client, get_store_context
+from app.core.auth import AdminSession, require_admin
+from app.core.dependencies import get_db, get_store_context
 from app.db.models.store import Store
 from app.db.models.menu import Menu
+from app.menu.constants import MENU_SOURCE_TEMP
+from app.menu.service import MenuService
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +26,14 @@ class ItemDetailsPayload(BaseModel):
 
 @router.get("/")
 async def get_item_details(
+    request: Request,
     store: Store = Depends(get_store_context),
     db: AsyncSession = Depends(get_db),
 ):
+    # In-house menu stores: every item the store lists (unavailable ones with active "0").
+    if store.menu_source == MENU_SOURCE_TEMP:
+        service = MenuService(db, getattr(request.app.state, "redis_client", None), None)
+        return await service.menu_document(store, include_unavailable=True)
 
     menu_id = 1
     # if store.id == 2:
@@ -45,14 +53,26 @@ async def get_item_details(
 @router.post("/")
 async def update_item_details(
     payload: ItemDetailsPayload,
+    request: Request,
     store: Store = Depends(get_store_context),
     db: AsyncSession = Depends(get_db),
-    redis_client: redis.Redis = Depends(get_redis_client),
+    session: AdminSession = Depends(require_admin),
 ):
     """
     Add a new row with updated json_items data, setting provider to 'ktr-one'.
     Wipes the catalog cache for this store so the new menu is fetched.
+
+    In-house menu stores: the posted items become available and the store's other items
+    unavailable (the LiveMenuPage selection works as a bulk availability toggle).
     """
+    if store.menu_source == MENU_SOURCE_TEMP:
+        service = MenuService(db, getattr(request.app.state, "redis_client", None), session.user.id)
+        result = await service.apply_live_selection(store, [i.get("itemid") for i in payload.items])
+        return {"status": "success", "message": "Live menu updated", **result}
+
+    redis_client: redis.Redis | None = getattr(request.app.state, "redis_client", None)
+    if redis_client is None:
+        raise HTTPException(status_code=503, detail="Redis connection not available")
     # Fetch default menu to preserve taxes, addons, etc.
     menu_id = 1
     logger.info(f"Fetching default menu id={menu_id} for store {store.id} to merge updates")

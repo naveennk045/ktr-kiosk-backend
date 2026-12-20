@@ -11,6 +11,7 @@ import redis.asyncio as redis
 
 from app.db.session import engine, Base, SessionLocal
 from app.db.bootstrap import ensure_default_store
+from app.db.migrations import run_startup_migrations
 from .routers import auth, catalog, order, admin, petpooja, itemdetails, discount
 from app.core.auth import require_admin
 from .routers.payment import payment
@@ -18,6 +19,8 @@ from app.core.config import settings
 from app.dashboard import analytics_router, orders_read_router
 from app.kds.router import router as kds_router
 from app.tms.router import router as tms_router
+from app.menu.migrations import TEMP_MENU_MIGRATIONS, TEMP_MENU_TABLES
+from app.menu.router import router as menu_router
 
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -77,7 +80,11 @@ async def lifespan(app: FastAPI):
             await conn.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_code VARCHAR(100);"))
             await conn.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_type VARCHAR(50);"))
             await conn.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS discount_value DECIMAL(10,2);"))
-            await conn.run_sync(Base.metadata.create_all)
+            # Tables owned by a startup migration are created there, not here.
+            await conn.run_sync(lambda sync_conn: Base.metadata.create_all(
+                sync_conn,
+                tables=[t for t in Base.metadata.sorted_tables if t.name not in TEMP_MENU_TABLES],
+            ))
             await conn.execute(text("ALTER TABLE discounts ADD COLUMN IF NOT EXISTS store_id INT REFERENCES stores(id) ON DELETE CASCADE;"))
             await conn.execute(text("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS preparing_at TIMESTAMPTZ;"))
             await conn.execute(text("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS ready_at TIMESTAMPTZ;"))
@@ -88,6 +95,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Failed to apply database alterations on startup: {e}", exc_info=True)
  
+    # One-time migrations (recorded in app_migrations). Before anything reads stores: 0001 adds
+    # stores.menu_source. A required migration that fails stops startup.
+    await run_startup_migrations(SessionLocal, TEMP_MENU_MIGRATIONS)
+
     async with SessionLocal() as session:
         await ensure_default_store(session)
  
@@ -327,3 +338,4 @@ app.include_router(kds_router, prefix="/kds", tags=["kds"])
 app.include_router(tms_router, prefix="/tms", tags=["tms"])
 app.include_router(itemdetails.router, prefix="/itemdetails", tags=["itemdetails"], dependencies=admin_only)
 app.include_router(discount.router)
+app.include_router(menu_router)

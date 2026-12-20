@@ -9,7 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_db
 from app.db.models.menu import Menu
-from app.db.models.store import StorePetpoojaCredentials
+from app.db.models.store import Store, StorePetpoojaCredentials
+from app.menu.constants import MENU_SOURCE_TEMP
 from app.services.catalog_service import CatalogService
 from app.utils.petpooja import PetpoojaClient, PetpoojaCredentials
 
@@ -167,6 +168,15 @@ async def petpooja_menu_push(
             exc_info=True,
         )
         return {"success": "0", "message": f"DB error: {db_err}"}
+
+    store = await db.get(Store, ppc.store_id)
+    if store is not None and store.menu_source == MENU_SOURCE_TEMP:
+        logger.info(
+            "[MenuWebhook][%s] Step 7/7 skipped: store %s uses the in-house menu; push kept for reference only",
+            trace_id,
+            ppc.store_id,
+        )
+        return {"success": "1", "message": "Menu received and stored successfully."}
 
     redis_client = request.app.state.redis_client
     if redis_client:

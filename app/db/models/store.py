@@ -23,6 +23,8 @@ class Store(Base):
     store_name = Column(String(255), nullable=False)
     is_active = Column(Boolean, nullable=False, server_default=text("true"))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # Where the kiosk menu comes from: 'petpooja' or 'temp' (in-house menu, app.menu).
+    menu_source = Column(String(16), nullable=False, server_default=text("'petpooja'"))
 
     petpooja_credentials = relationship(
         "StorePetpoojaCredentials",
