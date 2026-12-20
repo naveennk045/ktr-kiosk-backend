@@ -32,6 +32,7 @@ from app.services.store_cache import (
     get_pinelabs_shared_cached,
 )
 from app.utils.petpooja import PetpoojaClient
+from app.menu.constants import MENU_SOURCE_TEMP
 from app.db.session import SessionLocal
 from app.kds.notify import emit_kitchen_event
 from app.core.logger import bind_log_context, log_event
@@ -136,12 +137,12 @@ class PaymentService:
         creds = await get_petpooja_credentials_cached(
             self.redis_client, self.db, order.store_id
         )
-        if not creds:
+        if not creds and store.menu_source != MENU_SOURCE_TEMP:
             raise HTTPException(
                 status_code=503,
                 detail="Petpooja is not configured for this store",
             )
-        petpooja = PetpoojaClient(self.http_client, creds)
+        petpooja = PetpoojaClient(self.http_client, creds) if creds else None
         catalog = CatalogService(self.redis_client, petpooja, store.id)
         return OrderService(self.db, catalog, petpooja, store, creds)
 

@@ -24,6 +24,7 @@ from app.services.petpooja_payload_builder import PetpoojaPayloadBuilder
 from app.utils.petpooja import PetpoojaClient, PetpoojaCredentials
 from app.utils.takeaway_charges import compute_takeaway_charges
 from app.core.logger import bind_log_context, log_event
+from app.menu.constants import MENU_SOURCE_TEMP
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +41,9 @@ class OrderService:
             self,
             db: AsyncSession,
             catalog_service: CatalogService,
-            petpooja_client: PetpoojaClient,
+            petpooja_client: PetpoojaClient | None,
             store: Store,
-            petpooja_creds: PetpoojaCredentials,
+            petpooja_creds: PetpoojaCredentials | None,
     ):
         self.db = db
         self.catalog = catalog_service
@@ -305,8 +306,15 @@ class OrderService:
     # --- 2. KDS Posting Logic ---
     async def sync_order_to_kds(self, order: Order) -> tuple[bool, str | None]:
         """
-        Posts the order to Petpooja.
+        Posts the order to Petpooja. Stores on the in-house menu (menu_source = 'temp') don't use
+        Petpooja any more: the push is skipped and kds_status stays NOT_POSTED.
         """
+        if self.store.menu_source == MENU_SOURCE_TEMP or self.petpooja is None:
+            log_event(logger, "petpooja.sync_skipped",
+                      f"{order.order_id} not sent to Petpooja (store uses the in-house menu)",
+                      order_id=order.order_id, store_id=self.store.id)
+            return False, None
+
         stmt = (
             select(Order)
             .options(selectinload(Order.line_items))

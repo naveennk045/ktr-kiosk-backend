@@ -6,6 +6,9 @@ Fetch priority (3-tier):
   2. PostgreSQL DB     — latest webhook-pushed menu (fallback if cache cold)
   3. Petpooja Live API — final fallback, 3-retry with exponential backoff
 
+Stores with stores.menu_source = 'temp' skip tiers 2-3: a cache miss rebuilds the menu from the
+in-house tables (app.menu) and never touches the menus table or Petpooja.
+
 Tax math helpers (money, find_item, build_sale_item, etc.) live in app.utils.tax_utils.
 Menu-to-catalog mapping lives in app.services.petpooja_mapper.PetpoojaMapper.
 """
@@ -15,6 +18,7 @@ from typing import Any, Dict, Optional
 
 import redis.asyncio as redis
 
+from app.menu.constants import MENU_SOURCE_TEMP
 from app.services.petpooja_mapper import PetpoojaMapper
 from app.utils.petpooja import PetpoojaClient
 
@@ -127,6 +131,10 @@ class CatalogService:
         except Exception as e:
             logger.error(f"Cache read error for '{channel}': {e}", exc_info=True)
 
+        # In-house menu stores: rebuild from app.menu tables, never fall through to Petpooja.
+        if db and await self._uses_temp_menu(db):
+            return await self._build_from_temp_menu(db, channel)
+
         # 2. DB — latest pushed menu
         if db:
             from app.db.models.menu import Menu
@@ -202,6 +210,27 @@ class CatalogService:
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    async def _uses_temp_menu(self, db: Any) -> bool:
+        from sqlalchemy import select
+        from app.db.models.store import Store
+
+        source = await db.scalar(select(Store.menu_source).where(Store.id == self.store_id))
+        return source == MENU_SOURCE_TEMP
+
+    async def _build_from_temp_menu(self, db: Any, channel: str) -> Dict[str, Any]:
+        from app.db.models.store import Store
+        from app.menu.composer import build_menu_document
+
+        store = await db.get(Store, self.store_id)
+        catalog_data = self._build_catalog(await build_menu_document(db, store))
+        # Every menu write clears these keys, so the long TTL is only a safety net.
+        try:
+            await self.redis.set(self._cache_key(channel), json.dumps(catalog_data), ex=86400)
+            logger.info(f"Cached in-house menu catalog for channel '{channel}' (store {self.store_id}).")
+        except Exception as e:
+            logger.warning(f"Cache write error for '{channel}': {e}", exc_info=True)
+        return catalog_data
 
     def _build_catalog(self, pp_data: Dict[str, Any]) -> Dict[str, Any]:
         """Map raw Petpooja data → internal catalog, then apply image overrides + sort."""
